@@ -106,26 +106,119 @@ export const customerServiceApi = {
   },
 
   /**
-   * 上传一个 Markdown 问答文件
+   * 文件检查 —— 秒传 / 断点续传的前置查询
    *
-   * <p>⚠️ <b>表单提交</b>(multipart/form-data),字段名是 {@code file}。
-   *    上传接口**只落库**:状态记「待处理」,切分 + 向量化是后台线程的活 ——
-   *    所以它返回得很快,前端要靠「刷新列表」看进度。
+   * <p>前端把文件切成片之前先拿 MD5 来问一句「这个内容是不是已经传过了」:
+   * <ul>
+   *   <li>{@code exists=false} → 库里没有,从头传;</li>
+   *   <li>{@code exists=true, needUpload=false} → <b>秒传</b>,一个字节都不用传;</li>
+   *   <li>{@code exists=true, needUpload=true} → <b>断点续传</b>,
+   *       {@code uploadedChunks} 里是已经传好的分片序号,只补传缺的那几片。</li>
+   * </ul>
    *
-   * <p>⚠️ <b>别设 Content-Type</b>:multipart 的 boundary 得由浏览器自己生成,
-   *    手写 header 会把 boundary 丢掉,后端收到的是个空表单。
+   * <p>⚠️ <b>{@code uploadedChunks} 里的序号从 0 开始</b>(和前端切片的下标一致)——
+   *    差一位就会漏传最后一片、或者重传第 0 片。
    *
-   * @param {File} file 选中的 .md 文件
-   * @returns {Promise<object>} 刚落库那条记录的信息(id / 文件名 / 状态)
+   * @param {object} params
+   * @param {string} params.fileMd5 文件 MD5(32 位十六进制)
+   * @param {number} [params.kbId] 所属知识库;不传 = 默认知识库
+   * @returns {Promise<{exists: boolean, needUpload: boolean, uploadedChunks: number[], totalChunks: number|null, uploadId: string|null}>}
    */
-  async uploadFile(file) {
+  async checkFile({ fileMd5, kbId } = {}) {
+    const payload = await postJson(`${CUSTOMER_BASE}/file/check`, {
+      fileMd5,
+      ...(kbId !== undefined && kbId !== null ? { kbId } : {}),
+    })
+    return unwrap(payload) || {}
+  },
+
+  /**
+   * 上传一片(分片上传的一步)
+   *
+   * <p>⚠️ <b>路径是 {@code /file/upload-chunk}</b>:这一组接口的路径统一是
+   *    「动词(+ 宾语)」,一个接口**只留一个路径**(别再在后端挂别名了)。
+   *
+   * <p>⚠️ <b>字段名和分片序号必须和后端对齐</b>:
+   * <ul>
+   *   <li>文件字段叫 {@code file}(不是 {@code chunk})—— 后端按这个名字取 MultipartFile;</li>
+   *   <li>{@code chunkNumber} <b>从 0 开始</b>(和前端切片的下标一致);</li>
+   *   <li>{@code chunkSize} <b>必填</b>(后端拿它做正数校验)。</li>
+   * </ul>
+   *
+   * <p>⚠️ <b>同一批分片的 {@code totalChunks} / {@code fileSize} 必须前后一致</b>:
+   *    后端拿它们防「前端换了切片大小还接着传」—— 拼出来的是一份对不上的文件。
+   *
+   * <p>⚠️ <b>别设 Content-Type</b>:multipart 的 boundary 得由浏览器自己生成。
+   *
+   * @param {object} params
+   * @param {Blob} params.file 这一片的二进制内容
+   * @param {string} params.fileMd5 整个文件的 MD5
+   * @param {number} params.chunkNumber 分片序号(从 0 开始)
+   * @param {number} params.totalChunks 总分片数
+   * @param {number} params.fileSize 整个文件的大小(字节)
+   * @param {number} params.chunkSize 每个分片的大小(字节)
+   * @param {string} params.fileName 原始文件名
+   * @param {number} [params.kbId] 所属知识库
+   * @param {AbortSignal} [params.signal] 取消信号
+   * @returns {Promise<{uploadId: string, chunkNumber: number, uploadedChunks: number, totalChunks: number}>}
+   */
+  async uploadChunk({
+    file,
+    fileMd5,
+    chunkNumber,
+    totalChunks,
+    fileSize,
+    chunkSize,
+    fileName,
+    kbId,
+    signal,
+  }) {
     const form = new FormData()
-    form.append('file', file)
+    form.append('file', file, file?.name || 'chunk')
+    form.append('fileMd5', fileMd5)
+    form.append('chunkNumber', String(chunkNumber))
+    form.append('totalChunks', String(totalChunks))
+    form.append('fileSize', String(fileSize))
+    form.append('chunkSize', String(chunkSize))
+    form.append('fileName', fileName)
+    if (kbId !== undefined && kbId !== null) form.append('kbId', String(kbId))
     const res = await fetchWithTimeout(
-      `${CUSTOMER_BASE}/md/upload`,
+      `${CUSTOMER_BASE}/file/upload-chunk`,
       { method: 'POST', body: form },
-      // 上传比普通请求慢(文件要落盘),超时给宽一点
-      { timeout: 60000 }
+      // ⚠️ 一片几 MB,慢一点的网也要给够时间(默认 30s 对大文件偏紧)
+      { timeout: 120000, signal }
+    )
+    if (!res.ok) throw new Error(await readErrorMessage(res))
+    return unwrap(await res.json()) || {}
+  },
+
+  /**
+   * 合并分片 —— 把传齐的片拼成一个完整文件,登记进知识库
+   *
+   * <p>⚠️ <b>幂等</b>:同一个文件合并两次,第二次直接返回第一次的结果
+   *    (前端重试、用户手滑点两下,都不该拼出两个文件、向量化两遍)。
+   *
+   * <p>⚠️ <b>路径是 {@code /file/merge-chunk}</b>:和 {@code /file/upload-chunk} 一对。
+   *
+   * <p>⚠️ <b>超时给宽一点</b>:合并要把所有分片读一遍再拼起来,大文件比普通请求慢。
+   *
+   * @param {object} params
+   * @param {string} params.fileMd5 要合并的文件 MD5
+   * @param {number} [params.kbId] 所属知识库
+   * @returns {Promise<{mdStorageId: number, fileName: string, fileSize: number, status: number, statusDesc: string, duplicated: boolean}>}
+   */
+  async mergeFile({ fileMd5, kbId } = {}) {
+    const res = await fetchWithTimeout(
+      `${CUSTOMER_BASE}/file/merge-chunk`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileMd5,
+          ...(kbId !== undefined && kbId !== null ? { kbId } : {}),
+        }),
+      },
+      { timeout: 120000 }
     )
     if (!res.ok) throw new Error(await readErrorMessage(res))
     return unwrap(await res.json()) || {}

@@ -112,13 +112,17 @@
 
     <!-- 工具条:上传 / 刷新 / 批量删除 -->
     <div class="flex flex-wrap items-center gap-2 mb-3">
+      <!--
+        ⚠️ 这里只负责「选文件」,真正的上传在下面的模态框里做
+           (算 MD5 → 秒传/续传判断 → 分片 → 合并)。
+           所以**不配 custom-request**:antd 自己那套上传会被 before-upload 返回的 false 拦住。
+      -->
       <a-upload
         accept=".md,text/markdown"
         :show-upload-list="false"
         :multiple="false"
         :disabled="uploading"
         :before-upload="beforeUpload"
-        :custom-request="doUpload"
       >
         <a-button type="primary" :loading="uploading">
           <template #icon><UploadOutlined /></template>
@@ -363,7 +367,7 @@
 
       <div class="mb-4 flex items-center gap-2">
         <a-tag :color="statusColor(detail.status)">{{ statusText(detail) }}</a-tag>
-        <span class="text-xs text-gray-400">{{ detail.fileSizeText || formatBytes(detail.fileSize) }}</span>
+        <span class="text-xs text-gray-400">{{ detail.fileSizeText || formatFileSize(detail.fileSize) }}</span>
       </div>
 
       <!-- 失败原因:完整的一段,不截断 -->
@@ -411,6 +415,19 @@
       </dl>
     </template>
   </a-drawer>
+
+  <!--
+    上传模态框 —— 真正上传大文件的地方(算 MD5 / 秒传 / 断点续传 / 分片 / 合并)。
+
+    ⚠️ 放在抽屉**外面**:antd 的 Modal 会挂到 body 上,放哪儿都不影响层级;
+       放外面是为了它跟抽屉的生命周期解耦 —— 关掉抽屉时它自己管自己。
+  -->
+  <KnowledgeFileUploadModal
+    v-model:open="uploadOpen"
+    :file="uploadFile"
+    @busy="uploading = $event"
+    @done="onUploadDone"
+  />
 </template>
 
 <script setup>
@@ -419,6 +436,8 @@ import { customerServiceApi } from '@/api/customer-service.js'
 import { describeError } from '@/api/base.js'
 import { copyText } from '@/utils/clipboard.js'
 import { safeGetItem, safeSetItem } from '@/utils/storage.js'
+import { formatFileSize } from '@/utils/file-md5.js'
+import KnowledgeFileUploadModal from '@/components/KnowledgeFileUploadModal.vue'
 
 const props = defineProps({
   /** 抽屉是否打开(v-model:open) */
@@ -438,6 +457,10 @@ const pageSize = ref(10)
 const loading = ref(false)
 /** 正在上传 */
 const uploading = ref(false)
+/** 上传模态框是否打开 */
+const uploadOpen = ref(false)
+/** 待上传的文件 */
+const uploadFile = ref(null)
 /** 正在删除的文件 id */
 const deleting = reactive(new Set())
 /** 勾选中的行 key */
@@ -528,15 +551,6 @@ const statusColor = (status) =>
 
 /** 是不是还在处理中(这种文件不让删) */
 const isProcessing = (record) => record.status === 0 || record.status === 1
-
-/** 文件大小(后端给了人类可读的那份,没有就自己换算) */
-const formatBytes = (bytes) => {
-  const n = Number(bytes)
-  if (!Number.isFinite(n) || n <= 0) return '—'
-  if (n < 1024) return `${n} B`
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(2)} KB`
-  return `${(n / 1024 / 1024).toFixed(2)} MB`
-}
 
 /**
  * 时间 → 本地时间
@@ -694,7 +708,7 @@ const columns = ref([
     dataIndex: 'fileSizeText',
     key: 'fileSize',
     width: 100,
-    customRender: ({ record }) => record.fileSizeText || formatBytes(record.fileSize),
+    customRender: ({ record }) => record.fileSizeText || formatFileSize(record.fileSize),
   },
   {
     title: '状态',
@@ -955,10 +969,14 @@ const handleTableChange = (page) => {
 }
 
 /**
- * 上传前的检查
+ * 选中文件后的检查 + 打开上传模态框
  *
  * <p>⚠️ 这道检查是**为了让用户少白跑一趟**:后端也会拒(只认 .md、10MB 上限),
  *    但那时文件已经选完了还得重新选。
+ *
+ * <p>⚠️ <b>返回 false 是故意的</b>:拦住 antd 自己那套上传 ——
+ *    真正的上传走模态框(算 MD5 → 秒传/续传 → 分片 → 合并),
+ *    走 antd 的直传就享受不到秒传和断点续传了。
  *
  * @returns {boolean} false = 不上传
  */
@@ -972,37 +990,26 @@ const beforeUpload = (file) => {
     showFeedback('error', '文件超过 10MB 上限')
     return false
   }
-  return true
+  uploadFile.value = file
+  uploadOpen.value = true
+  return false
 }
 
 /**
- * 真的上传
+ * 上传完成(模态框那边传过来的)
  *
- * <p>antd 的 Upload 默认自己发请求,但后端要的是 multipart 且字段名固定为 {@code file} ——
- *    用 {@code customRequest} 自己发,顺带把「上传中」和失败原因都接住。
+ * <p>⚠️ <b>筛选着的时候,新文件可能压根不在列表里</b> ——
+ *    说清楚,不然用户传完了在列表里翻不到,会以为没传上去。
  */
-const doUpload = async ({ file, onSuccess, onError }) => {
-  uploading.value = true
-  try {
-    const data = await customerServiceApi.uploadFile(file)
-    onSuccess?.(data)
-    const name = data.originalFileName || file.name
-    // ⚠️ **筛选着的时候,新文件可能压根不在列表里** ——
-    //    说清楚,不然用户传完了在列表里翻不到,会以为没传上去。
-    showFeedback(
-      'success',
-      `「${name}」已上传,正在切分并向量化${hasActiveQuery.value ? '(当前有筛选条件,列表里可能看不到它)' : ''}`,
-      { autoClose: true }
-    )
-    // 新文件在第一页 —— 回第一页才看得见它
-    current.value = 1
-    await loadFiles()
-  } catch (e) {
-    onError?.(e)
-    showFeedback('error', describeError(e, '上传失败'))
-  } finally {
-    uploading.value = false
-  }
+const onUploadDone = async () => {
+  // 新文件在第一页 —— 回第一页才看得见它
+  current.value = 1
+  await loadFiles()
+  showFeedback(
+    'success',
+    `文件已上传,正在切分并向量化${hasActiveQuery.value ? '(当前有筛选条件,列表里可能看不到它)' : ''}`,
+    { autoClose: true }
+  )
 }
 
 /* ──────────────────────────────────────────────────────────────────────
@@ -1202,7 +1209,12 @@ const startListResize = (event) => startDrawerResize(event, listWidth)
 const startDetailResize = (event) => startDrawerResize(event, detailWidth)
 
 /** 关闭 */
-const close = () => emit('update:open', false)
+const close = () => {
+  // ⚠️ 上传模态框也得跟着关:它是挂在 body 上的独立弹层,
+  //    抽屉关了它还浮在那儿,用户会以为点错了。
+  uploadOpen.value = false
+  emit('update:open', false)
+}
 
 // 一进来就把记住的列宽套上
 restoreColumnWidths()
