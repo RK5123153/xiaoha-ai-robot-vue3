@@ -116,8 +116,16 @@
         ⚠️ 这里只负责「选文件」,真正的上传在下面的模态框里做
            (算 MD5 → 秒传/续传判断 → 分片 → 合并)。
            所以**不配 custom-request**:antd 自己那套上传会被 before-upload 返回的 false 拦住。
+
+        ⚠️ **key 是为了「重选同一个文件」**:浏览器里 <input type="file"> 的值变了
+           才会触发 change 事件 —— 选了同一个文件,值没变,change 就不触发,
+           于是「再传一次刚才那个文件」既不弹模态框也没有任何提示。
+           antd 内部那个隐藏 input 选完文件后**不会清空自己的值**
+           (它只重置了自己的 uid),所以这里在每次选完文件后把 key 加一 ——
+           组件被重新挂载,里面是个<b>全新的、空的</b> input,下一次选同一个文件也能触发 change。
       -->
       <a-upload
+        :key="uploadInputKey"
         accept=".md,text/markdown"
         :show-upload-list="false"
         :multiple="false"
@@ -159,7 +167,7 @@
 
     <!-- 列表 -->
     <a-table
-      row-key="id"
+      :row-key="rowKey"
       size="small"
       :columns="columns"
       :data-source="files"
@@ -201,13 +209,15 @@
         </template>
 
         <!--
-          状态:**只有失败的文件能点**,点开就是失败原因。
+          状态:**只有失败的行能点**,点开就是失败原因。
           ⚠️ 失败原因**不往单元格里塞** —— 那玩意儿有的一屏长,
              塞进表格会把整张表撑变形(而且还得靠悬停才看得到,等于没有)。
              单元格只放一个状态标签,点它去单独的一页里看完整原因。
+          ⚠️ 状态码是**列表统一的那一套**(0上传中 1待处理 2向量化中 3已完成 4失败),
+             知识库文件和「还没合并完的上传会话」共用 —— 见 FileListStatusEnum。
         -->
         <template v-else-if="column.key === 'status'">
-          <a-tooltip v-if="record.status === 3" title="点击查看失败原因" placement="top">
+          <a-tooltip v-if="record.status === 4" title="点击查看失败原因" placement="top">
             <button
               type="button"
               class="status-btn"
@@ -220,9 +230,16 @@
           <a-tag v-else :color="statusColor(record.status)">{{ statusText(record) }}</a-tag>
         </template>
 
-        <!-- 切块/向量:向量化到底做没做成,看这两个数最直观 -->
+        <!--
+          切块/向量:向量化到底做没做成,看这两个数最直观。
+          ⚠️ 「还没合并完的上传会话」那行显示的是**分片进度**(已传/总片数)——
+             它还没进知识库,谈不上切块和向量。
+        -->
         <template v-else-if="column.key === 'chunks'">
-          <span v-if="record.chunkCount || record.vectorCount" class="text-gray-600">
+          <span v-if="isUpload(record)" class="text-gray-600">
+            {{ record.uploadedChunks ?? 0 }} / {{ record.totalChunks ?? 0 }} 片
+          </span>
+          <span v-else-if="record.chunkCount || record.vectorCount" class="text-gray-600">
             {{ record.chunkCount ?? 0 }} / {{ record.vectorCount ?? 0 }}
           </span>
           <span v-else class="text-gray-300">—</span>
@@ -238,22 +255,36 @@
         <!-- 操作 -->
         <template v-else-if="column.key === 'action'">
           <div class="flex items-center gap-1">
-            <a-button type="link" size="small" @click="openRemark(record)">备注</a-button>
+            <!--
+              ⚠️ 「还没合并完的上传会话」没有备注可改(它还不是知识库文件)——
+                 给它一个备注按钮,点了只能报错。
+            -->
+            <a-button v-if="!isUpload(record)" type="link" size="small" @click="openRemark(record)">
+              备注
+            </a-button>
 
             <!--
               ⚠️ 「待处理 / 向量化中」的文件删不掉(后端业务码 20010):
                  异步线程可能正拿着它干活,删了只会让那次向量化白跑。
                  所以这里**提前把按钮禁掉**,并说清为什么 —— 而不是让用户点了才吃一个后端的拒绝。
+              ⚠️ 「上传中」的那行是**上传会话**,删它走的是另一个接口
+                 (连带把磁盘上的分片一起清掉)—— 别拿文件删除的接口去删它。
             -->
             <a-popconfirm
               v-if="!isProcessing(record)"
-              title="删除后不可恢复(文件和向量都会清掉),确定删除?"
+              :title="
+                isUpload(record)
+                  ? '这次上传还没完成,删掉会连分片一起清掉(之后可以重新传),确定删除?'
+                  : '删除后不可恢复(文件和向量都会清掉),确定删除?'
+              "
               ok-text="删除"
               cancel-text="取消"
               :ok-button-props="{ danger: true }"
               @confirm="doDelete(record)"
             >
-              <a-button type="link" size="small" danger :loading="deleting.has(record.id)">删除</a-button>
+              <a-button type="link" size="small" danger :loading="deleting.has(rowKey(record))">
+                删除
+              </a-button>
             </a-popconfirm>
             <a-tooltip v-else title="文件正在处理中,等处理结束后才能删除" placement="top">
               <!-- ⚠️ 套一层 span:禁用的按钮不派发鼠标事件,tooltip 挂它身上弹不出来 -->
@@ -372,7 +403,7 @@
 
       <!-- 失败原因:完整的一段,不截断 -->
       <div
-        v-if="detail.status === 3 && detail.errorMsg"
+        v-if="detail.status === 4 && detail.errorMsg"
         class="mb-4 rounded-lg border border-red-200 bg-red-50 p-3"
       >
         <p class="m-0 mb-1 text-xs font-medium text-red-600">失败原因</p>
@@ -381,22 +412,42 @@
 
       <!-- 明细 -->
       <dl class="m-0 grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
-        <dt class="text-gray-500">文件 ID</dt>
+        <dt class="text-gray-500">{{ isUpload(detail) ? '上传会话 ID' : '文件 ID' }}</dt>
         <dd class="m-0 text-gray-800">{{ detail.id }}</dd>
 
-        <dt class="text-gray-500">落盘文件名</dt>
-        <dd class="m-0 break-all text-gray-800">{{ detail.newFileName || '—' }}</dd>
+        <!--
+          ⚠️ 「还没合并完的上传会话」还没进知识库:没有落盘文件、没有哈希、
+             也没有向量 —— 显示成一堆「—」只会让人以为数据丢了。
+             换成上传会话自己有的信息。
+        -->
+        <template v-if="isUpload(detail)">
+          <dt class="text-gray-500">分片进度</dt>
+          <dd class="m-0 text-gray-800">
+            已传 {{ detail.uploadedChunks ?? 0 }} / {{ detail.totalChunks ?? 0 }} 片
+          </dd>
 
-        <dt class="text-gray-500">内容哈希</dt>
-        <dd class="m-0 break-all text-xs text-gray-600">{{ detail.fileHash || '—' }}</dd>
+          <dt class="text-gray-500">上传 ID</dt>
+          <dd class="m-0 break-all text-xs text-gray-600">{{ detail.uploadId || '—' }}</dd>
 
-        <dt class="text-gray-500">切块 / 向量</dt>
-        <dd class="m-0 text-gray-800">
-          {{ detail.chunkCount ?? 0 }} 块 / {{ detail.vectorCount ?? 0 }} 条向量
-        </dd>
+          <dt class="text-gray-500">过期时间</dt>
+          <dd class="m-0 text-gray-800">{{ formatTime(detail.expireTime) }}</dd>
+        </template>
 
-        <dt class="text-gray-500">向量模型</dt>
-        <dd class="m-0 text-gray-800">{{ detail.embeddingModel || '—' }}</dd>
+        <template v-else>
+          <dt class="text-gray-500">落盘文件名</dt>
+          <dd class="m-0 break-all text-gray-800">{{ detail.newFileName || '—' }}</dd>
+
+          <dt class="text-gray-500">内容哈希</dt>
+          <dd class="m-0 break-all text-xs text-gray-600">{{ detail.fileHash || '—' }}</dd>
+
+          <dt class="text-gray-500">切块 / 向量</dt>
+          <dd class="m-0 text-gray-800">
+            {{ detail.chunkCount ?? 0 }} 块 / {{ detail.vectorCount ?? 0 }} 条向量
+          </dd>
+
+          <dt class="text-gray-500">向量模型</dt>
+          <dd class="m-0 text-gray-800">{{ detail.embeddingModel || '—' }}</dd>
+        </template>
 
         <dt class="text-gray-500">所属知识库</dt>
         <dd class="m-0 text-gray-800">{{ detail.kbId ?? '默认知识库' }}</dd>
@@ -407,11 +458,13 @@
         <dt class="text-gray-500">更新时间</dt>
         <dd class="m-0 text-gray-800">{{ formatTime(detail.updateTime) }}</dd>
 
-        <dt class="text-gray-500">备注</dt>
-        <dd class="m-0 flex items-start gap-1 text-gray-800">
-          <span class="flex-1 break-all">{{ detail.remark || '—' }}</span>
-          <a-button type="link" size="small" @click="openRemark(detail)">编辑</a-button>
-        </dd>
+        <template v-if="!isUpload(detail)">
+          <dt class="text-gray-500">备注</dt>
+          <dd class="m-0 flex items-start gap-1 text-gray-800">
+            <span class="flex-1 break-all">{{ detail.remark || '—' }}</span>
+            <a-button type="link" size="small" @click="openRemark(detail)">编辑</a-button>
+          </dd>
+        </template>
       </dl>
     </template>
   </a-drawer>
@@ -461,10 +514,41 @@ const uploading = ref(false)
 const uploadOpen = ref(false)
 /** 待上传的文件 */
 const uploadFile = ref(null)
-/** 正在删除的文件 id */
+/** 正在删除的行(存的是行 key,不是 id —— 见 rowKey) */
 const deleting = reactive(new Set())
 /** 勾选中的行 key */
 const selectedKeys = ref([])
+/**
+ * 上传组件的 key —— 每次选完文件加一
+ *
+ * <p>⚠️ 存在的理由:antd 的上传组件内部是个 <input type="file">,
+ * 选完文件后**不会清空 input 的值**(它只重置了自己的 uid)——
+ * 而浏览器只有在 input 的值变了才会触发 change 事件。
+ * 于是「传完一个文件,再选同一个文件传一次」这个动作**什么都不会发生**:
+ * 不弹模态框,也没有任何提示。
+ * key 加一 → 组件被重新挂载 → 里面是个全新的、空的 input → 选同一个文件也能触发 change。
+ */
+const uploadInputKey = ref(0)
+
+/**
+ * 一行的唯一标识
+ *
+ * <p>⚠️ <b>不能只用 id</b>:列表里有两种行(知识库文件 / 还没合并完的上传会话),
+ * 两张表的 id 可能撞号 —— 用同一个 id 当 key,表格会认为这是同一行,
+ * 勾选、删除、展开全都会串。
+ *
+ * @param {object} record 一行
+ * @returns {string} 行 key
+ */
+const rowKey = (record) => `${record?.recordType || 'file'}-${record?.id}`
+
+/**
+ * 这一行是不是「还没合并完的上传会话」
+ *
+ * @param {object} record 一行
+ * @returns {boolean}
+ */
+const isUpload = (record) => record?.recordType === 'upload'
 
 /**
  * 查询条件 —— **存两份**:填的和生效的。
@@ -526,13 +610,22 @@ const clearFeedback = () => {
   feedback.value = null
 }
 
-/** 状态筛选项 */
+/**
+ * 状态筛选项
+ *
+ * <p>⚠️ <b>码值是「列表统一的那一套」</b>(后端 {@code FileListStatusEnum}):
+ * 0上传中 1待处理 2向量化中 3已完成 4失败。
+ * 知识库文件和「还没合并完的上传会话」共用这一套 ——
+ * 两张表各自的码值不是一回事(知识库文件 0 是「待处理」,上传会话 0 是「上传中」),
+ * 前端要是自己按来源猜,迟早把「待处理」显示成「上传中」。
+ */
 const statusOptions = [
   { value: -1, label: '全部状态' },
-  { value: 0, label: '待处理' },
-  { value: 1, label: '向量化中' },
-  { value: 2, label: '已完成' },
-  { value: 3, label: '失败' },
+  { value: 0, label: '上传中' },
+  { value: 1, label: '待处理' },
+  { value: 2, label: '向量化中' },
+  { value: 3, label: '已完成' },
+  { value: 4, label: '失败' },
 ]
 
 /**
@@ -541,16 +634,21 @@ const statusOptions = [
  * <p>后端给了 {@code statusDesc},直接用它的;它没有(老数据 / 后端换了字段)再退回本地这张表。
  */
 const statusText = (record) => {
-  const fallback = { 0: '待处理', 1: '向量化中', 2: '已完成', 3: '失败' }
+  const fallback = { 0: '上传中', 1: '待处理', 2: '向量化中', 3: '已完成', 4: '失败' }
   return record.statusDesc || fallback[record.status] || '未知'
 }
 
 /** 状态标签的颜色 */
 const statusColor = (status) =>
-  ({ 0: 'default', 1: 'processing', 2: 'success', 3: 'error' })[status] || 'default'
+  ({ 0: 'default', 1: 'processing', 2: 'processing', 3: 'success', 4: 'error' })[status] || 'default'
 
-/** 是不是还在处理中(这种文件不让删) */
-const isProcessing = (record) => record.status === 0 || record.status === 1
+/**
+ * 是不是还在处理中(这种文件不让删)
+ *
+ * <p>⚠️ <b>「上传中」不在里面</b>:那是上传会话,它删起来走的是另一个接口
+ * (见 doDelete)—— 删了会连分片一起清掉,正是用户想要的。
+ */
+const isProcessing = (record) => record.status === 1 || record.status === 2
 
 /**
  * 时间 → 本地时间
@@ -941,7 +1039,8 @@ const scheduleAutoRefresh = () => {
   // ⚠️ 抽屉关了就不刷了 —— 用户看不见,还在跑纯属浪费
   //    (关的动作可能在请求还在飞的时候发生,这时候 finally 里还会走到这儿)
   if (!props.open) return
-  if (!files.value.some((f) => isProcessing(f))) return
+  // ⚠️ 「上传中」的那行也要刷:它的已传片数在变(合并成功后这行会自动消失,刷新也就停了)
+  if (!files.value.some((f) => isProcessing(f) || isUpload(f))) return
   refreshTimer = setTimeout(async () => {
     await loadFiles({ silent: true })
   }, 3000)
@@ -992,6 +1091,11 @@ const beforeUpload = (file) => {
   }
   uploadFile.value = file
   uploadOpen.value = true
+  // ⚠️ **把上传组件重新挂载一次**:它内部那个 <input type="file"> 选完文件后
+  //    不会清空自己的值,而浏览器只在值变了的时候才触发 change ——
+  //    不重挂的话,「再选同一个文件传一次」这个动作什么都不会发生
+  //    (不弹模态框,也没有任何提示)。重挂之后里面是个全新的、空的 input。
+  uploadInputKey.value += 1
   return false
 }
 
@@ -1039,7 +1143,9 @@ const detailMode = ref('full')
 const detail = computed(() => {
   const file = detailFile.value
   if (!file) return null
-  return files.value.find((f) => f.id === file.id) || file
+  // ⚠️ 按**行 key**找,不能按 id —— 知识库文件和上传会话的 id 可能撞号,
+  //    按 id 找会串到另一个表的那一行去
+  return files.value.find((f) => rowKey(f) === rowKey(file)) || file
 })
 
 /**
@@ -1113,25 +1219,40 @@ const saveRemark = async () => {
 }
 
 /**
- * 删掉一个文件
+ * 删掉一行
+ *
+ * <p>⚠️ <b>两种行走的不是同一个接口</b>:
+ * <ul>
+ *   <li>知识库文件 → 删文件(连同向量、磁盘上的文件);</li>
+ *   <li>上传会话(还没合并完的)→ 删上传会话(连同磁盘上的分片、分片记录)——
+ *       删了它,同一份文件不用等过期就能重新传。</li>
+ * </ul>
  *
  * <p>⚠️ 删掉的是本页的最后一条时,得往前翻一页 ——
- *    留在一个已经不存在的页码上,表格会空着(后端会把越界的页号拉回去,
+ *    留在一个已经不存在的页码上,表格会空着(后端会把越界的页码拉回去,
  *    但页码显示会和内容对不上)。
  */
 const doDelete = async (record) => {
-  if (deleting.has(record.id)) return
-  deleting.add(record.id)
+  const key = rowKey(record)
+  if (deleting.has(key)) return
+  deleting.add(key)
   try {
-    await customerServiceApi.deleteFile({ id: record.id })
-    showFeedback('success', `「${record.originalFileName}」已删除`, { autoClose: true })
+    if (isUpload(record)) {
+      await customerServiceApi.deleteUpload({ id: record.id })
+      showFeedback('success', `「${record.originalFileName}」这次上传已删除(分片也清掉了)`, {
+        autoClose: true,
+      })
+    } else {
+      await customerServiceApi.deleteFile({ id: record.id })
+      showFeedback('success', `「${record.originalFileName}」已删除`, { autoClose: true })
+    }
     if (files.value.length === 1 && current.value > 1) current.value -= 1
-    selectedKeys.value = selectedKeys.value.filter((id) => id !== record.id)
+    selectedKeys.value = selectedKeys.value.filter((k) => k !== key)
     await loadFiles()
   } catch (e) {
     showFeedback('error', describeError(e, '删除失败'))
   } finally {
-    deleting.delete(record.id)
+    deleting.delete(key)
   }
 }
 
@@ -1143,7 +1264,7 @@ const doDelete = async (record) => {
  *    删掉几个、失败几个、失败的为什么失败、处理中的那几个没删(后端不让删)。
  */
 const doBatchDelete = async () => {
-  const targets = files.value.filter((f) => selectedKeys.value.includes(f.id))
+  const targets = files.value.filter((f) => selectedKeys.value.includes(rowKey(f)))
   if (!targets.length) return
 
   // 处理中的文件后端不让删 —— 提前剔掉,别让用户白等一轮报错
@@ -1155,8 +1276,14 @@ const doBatchDelete = async () => {
     return
   }
 
+  // ⚠️ 两种行走的接口不一样 —— 混着删的话,「删文件」的接口会拿着会话 id 去删,
+  //    删不掉(还可能报「文件不存在」),用户看着就是「点了没反应」。
   const results = await Promise.allSettled(
-    deletable.map((f) => customerServiceApi.deleteFile({ id: f.id }))
+    deletable.map((f) =>
+      isUpload(f)
+        ? customerServiceApi.deleteUpload({ id: f.id })
+        : customerServiceApi.deleteFile({ id: f.id })
+    )
   )
   const failed = results
     .map((r, i) => (r.status === 'rejected' ? deletable[i] : null))

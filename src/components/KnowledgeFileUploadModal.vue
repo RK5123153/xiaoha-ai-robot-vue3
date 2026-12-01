@@ -177,12 +177,34 @@ const progressStatus = computed(() => {
   return 'active'
 })
 
-/** 提示框的类型 */
+/**
+ * 提示框的类型
+ *
+ * <p>⚠️ <b>合并阶段必须是蓝色(info),不能是绿色</b>:绿色(success)会让人以为
+ * 「上传已经成功了」—— 其实那会儿分片才刚传完、正在拼文件,
+ * 文件<b>还没进知识库</b>。只有真的合并完了(phase=done)才配绿色。
+ */
 const alertType = computed(() => {
   if (phase.value === 'done') return 'success'
   if (phase.value === 'error') return 'error'
   return 'info'
 })
+
+/**
+ * 把「上一次任务」的痕迹清干净
+ *
+ * <p>⚠️ <b>换文件(或者把同一个文件重新打开模态框)时必须清</b>:
+ * 上一个任务传完了,进度条停在 100%、提示写着「上传完成」——
+ * 这时候再选一个文件,模态框里<b>先显示的还是上一次的进度</b>,
+ * 用户看着像「还没点开始上传,就已经传完了」。
+ * 所以每次重新开始(算 MD5 之前)都把进度、状态文案清成初始值。
+ */
+const resetProgress = () => {
+  percent.value = 0
+  uploadedBytes.value = 0
+  statusText.value = ''
+  errorText.value = ''
+}
 
 /**
  * 算 MD5
@@ -191,6 +213,8 @@ const alertType = computed(() => {
  */
 const startHashing = async (file) => {
   if (!file) return
+  // ⚠️ 先把上一个任务的进度清干净 —— 见 resetProgress 的说明
+  resetProgress()
   // ⚠️ 同一个文件正在算就别再起一遍:
   //    「选了文件」和「模态框打开」是两个独立的 watcher,选文件时两个都会触发 ——
   //    不挡一下就会把刚起头的那次掐掉重来(大文件白等一遍)。

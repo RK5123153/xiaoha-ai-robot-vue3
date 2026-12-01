@@ -74,18 +74,29 @@ export const customerServiceApi = {
    *   {@link unwrap} 只拆得出 {@code data}(本页的数组),翻页信息得自己从信封上读 ——
    *   漏了这一步,分页条上的「共 N 条」永远是 0。
    *
+   * <p>⚠️ <b>列表里有两种行</b>(大文件分片上传带来的):
+   *   <ul>
+   *     <li>{@code recordType: 'file'} —— 已经进了知识库的文件;</li>
+   *     <li>{@code recordType: 'upload'} —— <b>还没合并完的上传会话</b>
+   *         (大文件传到一半断了)。它的 {@code id} 是<b>上传会话</b>的 id,
+   *         删它得走 {@link customerServiceApi.deleteUpload},不是 deleteFile。</li>
+   *   </ul>
+   *   两张表的 id 可能撞号,所以一行的唯一标识得用 {@code recordType + id} 拼起来。
+   *
+   * <p>⚠️ <b>status 是「列表统一状态码」</b>:0上传中 1待处理 2向量化中 3已完成 4失败。
+   *
    * @param {object} [params]
    * @param {number} [params.current] 页号(从 1 开始)
    * @param {number} [params.size] 一页多少条(后端上限 100)
    * @param {number} [params.kbId] 只看某个知识库;不传 = 全部
-   * @param {number} [params.status] 只看某个处理状态;不传 = 全部
+   * @param {number} [params.status] 只看某个处理状态(列表统一状态码);不传 = 全部
    * @param {string} [params.fileName] 文件名(子串,大小写不敏感);不传 = 不过滤
    * @param {string} [params.startDate] 创建时间起点(含当天),格式 {@code yyyy-MM-dd}
    * @param {string} [params.endDate] 创建时间终点(含当天),格式 {@code yyyy-MM-dd}
    * @returns {Promise<{items: Array<object>, total: number, size: number, current: number, pages: number}>}
    */
   async listFiles({ current = 1, size = 10, kbId, status, fileName, startDate, endDate } = {}) {
-    const payload = await postJson(`${CUSTOMER_BASE}/md/list`, {
+    const payload = await postJson(`${CUSTOMER_BASE}/file/list`, {
       current,
       size,
       ...(kbId !== undefined && kbId !== null ? { kbId } : {}),
@@ -236,7 +247,7 @@ export const customerServiceApi = {
    * @returns {Promise<boolean>}
    */
   async updateRemark({ id, remark }) {
-    const payload = await postJson(`${CUSTOMER_BASE}/md/remark`, { id, remark })
+    const payload = await postJson(`${CUSTOMER_BASE}/file/remark`, { id, remark })
     return !!unwrap(payload)
   },
 
@@ -247,11 +258,31 @@ export const customerServiceApi = {
    *    异步线程可能正拿着它干活。前端该提前把按钮禁掉,而不是等后端来拒。
    *
    * @param {object} params
-   * @param {number} params.id 文件 id
+   * @param {number} params.id 文件 id(列表里 {@code recordType=file} 那行的 id)
    * @returns {Promise<boolean>}
    */
   async deleteFile({ id }) {
-    const payload = await postJson(`${CUSTOMER_BASE}/md/delete`, { id })
+    const payload = await postJson(`${CUSTOMER_BASE}/file/delete`, { id })
+    return !!unwrap(payload)
+  },
+
+  /**
+   * 删除上传会话 —— 大文件传到一半被中断了,把这次上传删掉。
+   *
+   * <p>⚠️ <b>和 deleteFile 不是一回事</b>:这个删的是「上传会话」,连带把
+   *    磁盘上的分片目录和 {@code t_file_chunk_info} 里的分片记录一起清掉。
+   *    删了它,同一份文件就<b>不用等 24 小时过期</b>就能重新传
+   *    (会话一直占着唯一索引的坑位,不删的话新会话建不出来)。
+   *
+   * <p>⚠️ <b>已经合并进知识库的会话不走这条路</b>(后端返回业务码 20017)——
+   *    那种情况要删的是知识库文件。
+   *
+   * @param {object} params
+   * @param {number} params.id 上传会话 id(列表里 {@code recordType=upload} 那行的 id)
+   * @returns {Promise<boolean>}
+   */
+  async deleteUpload({ id }) {
+    const payload = await postJson(`${CUSTOMER_BASE}/file/delete-upload`, { id })
     return !!unwrap(payload)
   },
 
