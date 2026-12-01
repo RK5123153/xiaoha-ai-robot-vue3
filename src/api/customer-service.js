@@ -21,7 +21,7 @@ import {
   API_BASE,
   fetchWithTimeout,
   postJson,
-  readErrorMessage,
+  readApiError,
   unwrap,
 } from './base.js'
 import { streamSse } from '@/utils/sse.js'
@@ -161,6 +161,10 @@ export const customerServiceApi = {
    *
    * <p>⚠️ <b>别设 Content-Type</b>:multipart 的 boundary 得由浏览器自己生成。
    *
+   * <p>⚠️ <b>失败时抛的是带状态码的 {@code ApiError}</b>:
+   *    调用方靠状态码判断「值不值得重试」(见 {@code isRetryableError})——
+   *    4xx(参数非法、会话冲突)= 重试没用,5xx/网络失败 = 退避后值得再试。
+   *
    * @param {object} params
    * @param {Blob} params.file 这一片的二进制内容
    * @param {string} params.fileMd5 整个文件的 MD5
@@ -199,7 +203,7 @@ export const customerServiceApi = {
       // ⚠️ 一片几 MB,慢一点的网也要给够时间(默认 30s 对大文件偏紧)
       { timeout: 120000, signal }
     )
-    if (!res.ok) throw new Error(await readErrorMessage(res))
+    if (!res.ok) throw await readApiError(res)
     return unwrap(await res.json()) || {}
   },
 
@@ -216,9 +220,10 @@ export const customerServiceApi = {
    * @param {object} params
    * @param {string} params.fileMd5 要合并的文件 MD5
    * @param {number} [params.kbId] 所属知识库
+   * @param {AbortSignal} [params.signal] 取消信号(用户点「取消上传」)
    * @returns {Promise<{mdStorageId: number, fileName: string, fileSize: number, status: number, statusDesc: string, duplicated: boolean}>}
    */
-  async mergeFile({ fileMd5, kbId } = {}) {
+  async mergeFile({ fileMd5, kbId, signal } = {}) {
     const res = await fetchWithTimeout(
       `${CUSTOMER_BASE}/file/merge-chunk`,
       {
@@ -229,9 +234,9 @@ export const customerServiceApi = {
           ...(kbId !== undefined && kbId !== null ? { kbId } : {}),
         }),
       },
-      { timeout: 120000 }
+      { timeout: 120000, signal }
     )
-    if (!res.ok) throw new Error(await readErrorMessage(res))
+    if (!res.ok) throw await readApiError(res)
     return unwrap(await res.json()) || {}
   },
 

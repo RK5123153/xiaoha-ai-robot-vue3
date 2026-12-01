@@ -94,7 +94,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { customerServiceApi } from '@/api/customer-service.js'
-import { describeError } from '@/api/base.js'
+import { combineSignals, describeError, isRetryableError } from '@/api/base.js'
 import { calculateFileMd5, formatFileSize, isAbortError } from '@/utils/file-md5.js'
 
 /**
@@ -112,17 +112,29 @@ const CHUNK_SIZE = 2 * 1024 * 1024
  * ⚠️ <b>别开太大</b>:后端对同一个上传会话的并发写入有上限,而且并发太高时
  *    单个请求的排队时间反而会拉长整体耗时 —— 3 片是个稳妥值。
  * ⚠️ 后端是支持分片并行上传的(它按「分片序号」排序合并,和到达顺序无关)。
+ * ⚠️ 后端对「同一个上传会话」的唯一索引竞争已经用 {@code ON CONFLICT} 处理了
+ *    (见后端 {@code AiCustomerServiceFileStorageMapper#insertSessionIfAbsent}),
+ *    所以并发传片**不会**因为撞唯一索引而失败 —— 前端的重试是留给网络抖动的,
+ *    不是给后端 bug 擦屁股的。
  */
 const CONCURRENCY = 3
 
-/** 一片最多试几次(网络抖一下不该让整个上传失败) */
+/**
+ * 一片最多试几次(含第一次)
+ *
+ * ⚠️ <b>只对「重试有意义」的失败用得上</b> —— 网络抖一下、后端 500。
+ *    「文件太大」「参数非法」这类 4xx 一次都不会重试(见 {@link uploadOneChunk})。
+ */
 const MAX_ATTEMPTS = 3
 
 /** 合并最多试几次 —— 合并是最后一步,失败了就白传了,能自己扛过去就别麻烦用户 */
 const MERGE_ATTEMPTS = 3
 
-/** 重试之间等多久(毫秒)—— 越往后等得越久,免得把后端压死 */
-const RETRY_DELAY_MS = 800
+/** 重试的基准等待(ms)—— 第一次重试等这么久,之后翻倍 */
+const RETRY_BASE_DELAY_MS = 600
+
+/** 重试最多等多久(ms)—— 再往后等下去用户就放弃了 */
+const RETRY_MAX_DELAY_MS = 5000
 
 const props = defineProps({
   /** 模态框是否打开(v-model:open) */
@@ -167,8 +179,18 @@ const sizeText = computed(() => (props.file ? formatFileSize(props.file.size) : 
 /** 正在忙吗(忙的时候不给随便关) */
 const busy = computed(() => ['checking', 'uploading', 'merging'].includes(phase.value))
 
-/** 要不要显示进度条那一块 */
-const showProgress = computed(() => busy.value || phase.value === 'done' || phase.value === 'error')
+/**
+ * 要不要显示进度条那一块
+ *
+ * <p>⚠️ <b>「有话要说」的时候也得显示</b>:取消上传之后 phase 回到 'ready'
+ *    (用户还能再点「开始上传」接着传),但那句话 ——「已取消上传(后端留着已传好的
+ *    分片,下次可以接着传)」—— 恰恰是这时候最该说的。
+ *    只按 phase 判断的话,这句话被设进了 statusText 却**永远看不见**,
+ *    用户只看到进度条消失,不知道刚才发生了什么、也不知道下次能接着传。
+ */
+const showProgress = computed(
+  () => busy.value || phase.value === 'done' || phase.value === 'error' || !!statusText.value
+)
 
 /** 进度条的状态 */
 const progressStatus = computed(() => {
@@ -274,6 +296,25 @@ const sleep = (ms, signal) =>
   })
 
 /**
+ * 第 n 次重试要等多久 —— **指数退避 + 抖动**
+ *
+ * <p>⚠️ <b>为什么要退避</b>:失败往往意味着「后端正忙」或者「网络正堵」,
+ *    立刻重试等于往正在喘气的后端上再加一脚 —— 越重试越堵、越堵越失败(惊群)。
+ *    所以越往后等得越久。
+ *
+ * <p>⚠️ <b>为什么要加抖动</b>:好几片同时失败时(后端挂了一秒),
+ *    没有抖动的话它们会在同一毫秒一起重试 —— 还是一窝蜂涌上去。
+ *    一半固定、一半随机:既保证「至少等这么久」,又把这几片错开。
+ *
+ * @param {number} attempt 第几次重试(从 1 开始)
+ * @returns {number} 毫秒
+ */
+const backoffDelay = (attempt) => {
+  const cap = Math.min(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), RETRY_MAX_DELAY_MS)
+  return Math.round(cap * (0.5 + Math.random() * 0.5))
+}
+
+/**
  * 传一片(带重试)
  *
  * @param {number} index 分片序号(从 0 开始)
@@ -306,9 +347,15 @@ const uploadOneChunk = async (index, totalChunks, signal) => {
     } catch (e) {
       if (isAbortError(e)) throw e
       lastError = e
+      // ⚠️ **不可重试的错误就别试了**:4xx 是「你的请求不对」——
+      //    文件太大、参数非法、会话冲突……再试两次也是同一个结果,
+      //    白白让用户多等好几秒,还把真正的原因盖住。
+      //    只有网络抖动、超时、后端 5xx 才值得再试(见 isRetryableError)。
+      if (!isRetryableError(e)) throw e
       if (attempt < MAX_ATTEMPTS) {
+        const wait = backoffDelay(attempt)
         statusText.value = `第 ${index + 1} 片没传上去,正在重试(${attempt}/${MAX_ATTEMPTS - 1})…`
-        await sleep(RETRY_DELAY_MS * attempt, signal)
+        await sleep(wait, signal)
       }
     }
   }
@@ -316,29 +363,85 @@ const uploadOneChunk = async (index, totalChunks, signal) => {
 }
 
 /**
+ * 把失败的片拼成一句能照着改的话
+ *
+ * <p>⚠️ <b>要说清「哪几片」和「为什么」</b>:只说「上传失败」的话,
+ *    用户既不知道是哪一片、也不知道该重传还是该换个文件。
+ *
+ * @param {{index: number, error: unknown}[]} failures
+ * @returns {string}
+ */
+const describeFailures = (failures) => {
+  const nums = failures.map((f) => f.index + 1).join('、')
+  // ⚠️ 兜底文案给「网络不通」:网络不通时 describeError 会把原文换成
+  //    「…,请检查后端服务是否在运行」,给别的词就会拼出「网络不通,网络不通」。
+  const reason = describeError(failures[0].error, '网络不通')
+  return `第 ${nums} 片没传上去(${reason})`
+}
+
+/**
  * 并发传若干片
+ *
+ * ⚠️ <b>用「工作池」而不是「分批」</b>:分批(一批 Promise.all 完了再下一批)有栅栏 ——
+ *    同一批里最慢的那片会把整批拖住,其他 worker 干等着;
+ *    工作池是「谁空谁拿下一片」:快的传得多、慢的不拖累别人。
  *
  * ⚠️ <b>并发度要收着</b>:太多请求同时打过去,单个请求排队的时间反而会拉长整体耗时。
  *
+ * ⚠️ <b>一片彻底失败就整体叫停</b>:剩下的片传上去也合并不了
+ *    (后端只会报「分片还没传完」,真正的失败原因反被盖住),
+ *    不如立刻停下来告诉用户「第几片没传上去、为什么」。
+ *
  * @param {number[]} indices 要传的分片序号
  * @param {number} totalChunks 总分片数
- * @param {AbortSignal} signal 取消信号
+ * @param {AbortSignal} userSignal 用户点的「取消上传」
  */
-const uploadChunks = async (indices, totalChunks, signal) => {
+const uploadChunks = async (indices, totalChunks, userSignal) => {
+  // ⚠️ 内部信号:有一片彻底失败时用它叫停其他 worker。
+  //    用户取消走 userSignal,两者合成一个给请求用。
+  const stop = new AbortController()
+  const signal = combineSignals(userSignal, stop.signal)
+  /** 彻底失败的片:序号 + 原因 */
+  const failures = []
   let cursor = 0
+
   const worker = async () => {
     while (cursor < indices.length) {
-      if (signal.aborted) throw new DOMException('已取消', 'AbortError')
+      // ⚠️ 用户取消 → 抛出去(整个上传按「已取消」收场)。
+      //    安静退出的话,上层会以为「传完了」,接着去调合并 —— 那就白合并了。
+      if (userSignal.aborted) throw new DOMException('已取消', 'AbortError')
+      // 内部叫停(别的片彻底失败了)→ 安静退出
+      if (signal.aborted) return
       const index = indices[cursor]
       cursor += 1
-      await uploadOneChunk(index, totalChunks, signal)
+      try {
+        await uploadOneChunk(index, totalChunks, signal)
+      } catch (e) {
+        // 用户取消 → 往上抛(整个上传按「已取消」收场)
+        if (userSignal.aborted) throw e
+        // ⚠️ 是「别的片失败」把大家叫停的 → 这一片不是它自己的错,别记进失败清单
+        if (stop.signal.aborted) return
+        failures.push({ index, error: e })
+        // 叫停其他 worker:合并不了了,别再白传
+        stop.abort()
+        return
+      }
     }
   }
+
   const workers = Array.from(
     { length: Math.min(CONCURRENCY, indices.length) },
     () => worker()
   )
   await Promise.all(workers)
+
+  // ⚠️ 兜底:worker 恰好在两片之间退出、来不及抛的时候,这里补一刀 ——
+  //    取消了就到此为止,别再往下走去合并。
+  if (userSignal.aborted) throw new DOMException('已取消', 'AbortError')
+
+  if (failures.length) {
+    throw new Error(describeFailures(failures))
+  }
 }
 
 /**
@@ -381,7 +484,7 @@ const startUpload = async () => {
     if (checked.needMerge) {
       phase.value = 'merging'
       statusText.value = '分片已传齐,正在合并…'
-      const merged = await mergeWithRetry(md5.value)
+      const merged = await mergeWithRetry(md5.value, signal)
       phase.value = 'done'
       percent.value = 100
       statusText.value = merged.duplicated
@@ -423,7 +526,7 @@ const startUpload = async () => {
     // ── 3. 合并 ────────────────────────────────────────────────
     phase.value = 'merging'
     statusText.value = '正在合并分片…'
-    const merged = await mergeWithRetry(md5.value)
+    const merged = await mergeWithRetry(md5.value, signal)
 
     phase.value = 'done'
     percent.value = 100
@@ -452,17 +555,23 @@ const startUpload = async () => {
  *
  * <p>⚠️ <b>重试是安全的</b>:合并接口是**幂等**的 —— 同一个 MD5 合并两次,
  * 返回的是同一条记录,不会拼出第二个文件、也不会向量化两遍。
+ *
+ * <p>⚠️ <b>但不是什么都值得重试</b>:「分片校验不通过」说明内容本身就是错的
+ *    (传漏了 / 传坏了),合并一百次还是错的 —— 那要把原因原样告诉用户,
+ *    而不是让用户盯着「合并失败,正在重试…」转三圈。
  */
-const mergeWithRetry = async (fileMd5) => {
+const mergeWithRetry = async (fileMd5, signal) => {
   let lastError = null
   for (let attempt = 1; attempt <= MERGE_ATTEMPTS; attempt++) {
     try {
-      return await customerServiceApi.mergeFile({ fileMd5 })
+      return await customerServiceApi.mergeFile({ fileMd5, signal })
     } catch (e) {
+      if (isAbortError(e)) throw e
       lastError = e
+      if (!isRetryableError(e)) throw e
       if (attempt < MERGE_ATTEMPTS) {
         statusText.value = `合并失败,正在重试(${attempt}/${MERGE_ATTEMPTS - 1})…`
-        await sleep(RETRY_DELAY_MS * attempt)
+        await sleep(backoffDelay(attempt), signal)
       }
     }
   }
