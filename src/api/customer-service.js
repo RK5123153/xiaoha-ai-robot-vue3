@@ -32,6 +32,18 @@ const CUSTOMER_BASE = `${API_BASE}/customer-service`
 /** 上传文件的上限(字节)—— 和后端 app.customer-service.max-file-size 一致(10MB) */
 const MAX_UPLOAD_SIZE = 10 * 1024 * 1024
 
+/**
+ * 知识库支持的文件扩展名 —— 和后端的 KnowledgeFileType 一一对应
+ *
+ * <p>⚠️ <b>accept 只是给浏览器的过滤提示,不是一道安全边界</b>:
+ *    用户可以在文件选择框里「所有文件」,后端照样会按扩展名再验一遍。
+ *    这里多写一份,是为了让用户在选文件的那一步就得到反馈(不用选完了再被后端拒)。
+ *
+ * <p>⚠️ 改这里要同步改后端的 KnowledgeFileType —— 两边不一致的话,
+ *    前端放行、后端拒掉(或反过来),用户看到的提示会前后矛盾。
+ */
+const SUPPORTED_EXTENSIONS = ['.md', '.markdown', '.pdf', '.doc', '.docx', '.txt']
+
 export const customerServiceApi = {
   /**
    * 提问 —— 检索知识库后作答,SSE 流式返回
@@ -293,4 +305,6 @@ export const customerServiceApi = {
 
   /** 上传大小上限(字节)—— 前端先拦一道,免得白跑一趟 */
   MAX_UPLOAD_SIZE,
+  /** 支持的扩展名(白名单)—— 文件选择框和上传前的检查都用它 */
+  SUPPORTED_EXTENSIONS,
 }

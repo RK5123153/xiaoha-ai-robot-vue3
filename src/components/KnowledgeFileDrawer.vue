@@ -1,6 +1,6 @@
 <template>
   <!--
-    客服问答文件管理 —— 一个 Drawer:条件查询 + 上传 Markdown 问答文件 + 分页列表 + 备注/删除。
+    客服问答文件管理 —— 一个 Drawer:条件查询 + 上传问答文件(Markdown/PDF/Word/TXT)+ 分页列表 + 备注/删除。
 
     ⚠️ 这不是「设置」页,是**知识库的运营台**:
        问答文件决定客服能答什么,上传完还要等后台切分 + 向量化(状态会自己变),
@@ -126,7 +126,7 @@
       -->
       <a-upload
         :key="uploadInputKey"
-        accept=".md,text/markdown"
+        :accept="acceptAttr"
         :show-upload-list="false"
         :multiple="false"
         :disabled="uploading"
@@ -134,7 +134,7 @@
       >
         <a-button type="primary" :loading="uploading">
           <template #icon><UploadOutlined /></template>
-          上传 Markdown 文件
+          上传问答文件
         </a-button>
       </a-upload>
 
@@ -309,7 +309,7 @@
           </template>
           <template v-else>
             <p class="mb-1 text-sm text-gray-500">还没有问答文件</p>
-            <p class="m-0 text-xs text-gray-400">上传 Markdown 问答文件,客服才能据此作答</p>
+            <p class="m-0 text-xs text-gray-400">上传问答文件(Markdown / PDF / Word / TXT),客服才能据此作答</p>
           </template>
         </div>
       </template>
@@ -529,6 +529,14 @@ const selectedKeys = ref([])
  * key 加一 → 组件被重新挂载 → 里面是个全新的、空的 input → 选同一个文件也能触发 change。
  */
 const uploadInputKey = ref(0)
+
+/**
+ * 文件选择框的 accept —— 支持的格式(Markdown / PDF / Word / TXT)
+ *
+ * <p>⚠️ <b>accept 只是提示,不是校验</b>:用户在文件选择框里选「所有文件」
+ *    照样能选到别的东西 —— 真正的拦截在 beforeUpload 和后端各有一道。
+ */
+const acceptAttr = computed(() => customerServiceApi.SUPPORTED_EXTENSIONS.join(','))
 
 /**
  * 一行的唯一标识
@@ -1070,7 +1078,7 @@ const handleTableChange = (page) => {
 /**
  * 选中文件后的检查 + 打开上传模态框
  *
- * <p>⚠️ 这道检查是**为了让用户少白跑一趟**:后端也会拒(只认 .md、10MB 上限),
+ * <p>⚠️ 这道检查是**为了让用户少白跑一趟**:后端也会拒(格式白名单、10MB 上限),
  *    但那时文件已经选完了还得重新选。
  *
  * <p>⚠️ <b>返回 false 是故意的</b>:拦住 antd 自己那套上传 ——
@@ -1080,9 +1088,11 @@ const handleTableChange = (page) => {
  * @returns {boolean} false = 不上传
  */
 const beforeUpload = (file) => {
-  const name = file?.name || ''
-  if (!name.toLowerCase().endsWith('.md')) {
-    showFeedback('error', '只支持 Markdown 文件(.md 后缀)')
+  const name = (file?.name || '').toLowerCase()
+  // ⚠️ 白名单和后端的 KnowledgeFileType 一一对应(Markdown / PDF / Word / TXT)
+  const supported = customerServiceApi.SUPPORTED_EXTENSIONS.some((ext) => name.endsWith(ext))
+  if (!supported) {
+    showFeedback('error', '只支持 Markdown(.md)、PDF(.pdf)、Word(.doc/.docx)、TXT(.txt) 文件')
     return false
   }
   if (file.size > customerServiceApi.MAX_UPLOAD_SIZE) {
