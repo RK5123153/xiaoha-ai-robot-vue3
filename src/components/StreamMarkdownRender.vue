@@ -3,11 +3,11 @@
     v-html 注入的内容拿不到 scoped 的 data-v 属性，
     所以下面所有针对渲染结果的样式都必须用 :deep() 穿透。
   -->
-  <div class="markdown-body markdown-content" v-html="html" @click="handleClick"></div>
+  <div ref="rootRef" class="markdown-body markdown-content" v-html="html" @click="handleClick"></div>
 </template>
 
 <script setup>
-import { ref, watch } from 'vue'
+import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { copyText } from '@/utils/clipboard.js'
 
@@ -25,6 +25,9 @@ const props = defineProps({
 })
 
 const html = ref('')
+
+/** 根元素 —— 图片加载失败的监听挂在它身上 */
+const rootRef = ref(null)
 
 /**
  * 渲染序号：用来丢弃过期结果
@@ -78,6 +81,42 @@ const handleClick = async (event) => {
     btn.textContent = '复制'
   }, 1500)
 }
+
+/**
+ * 图片加载失败 → 换成链接
+ *
+ * ⚠️ 为什么要有这一步：
+ *   知识库里的图片地址是**外链**（别人家的 CDN），可能已经过期、
+ *   可能被防盗链挡掉 —— 用户看到的是一个裂图图标，
+ *   而地址就在旁边，他却点不开（图片上没法点）。
+ *   换成文字链接之后，至少还能点开看看。
+ *
+ * ⚠️ **error 事件不冒泡**，但在**捕获阶段**能被祖先收到 ——
+ *   所以监听器挂在根元素上，而且要用 true（捕获）。
+ *   v-html 里的元素拿不到 Vue 的事件绑定，只能这么干。
+ */
+const handleImageError = (event) => {
+  const target = event.target
+  if (!target || target.tagName !== 'IMG') return
+  const src = target.getAttribute('src')
+  if (!src) return
+
+  const link = document.createElement('a')
+  link.href = src
+  link.textContent = target.getAttribute('alt') || src
+  link.className = 'image-fallback'
+  link.target = '_blank'
+  link.rel = 'noopener noreferrer'
+  target.replaceWith(link)
+}
+
+onMounted(() => {
+  rootRef.value?.addEventListener('error', handleImageError, true)
+})
+
+onBeforeUnmount(() => {
+  rootRef.value?.removeEventListener('error', handleImageError, true)
+})
 </script>
 
 <style scoped>
@@ -262,6 +301,15 @@ const handleClick = async (event) => {
   border-radius: 8px;
   margin: 0.3em 0;
   display: block;
+}
+
+/* 图片加载失败后换成的链接（见 handleImageError） */
+.markdown-body :deep(.image-fallback) {
+  display: inline-block;
+  max-width: 100%;
+  color: #4d6bfe;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
 }
 
 .markdown-body :deep(hr) {

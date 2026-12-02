@@ -166,7 +166,63 @@ const defaultLinkOpen =
   md.renderer.rules.link_open ||
   ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options))
 
+const defaultLinkClose =
+  md.renderer.rules.link_close ||
+  ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options))
+
+/**
+ * 文字规则 —— 认一下 token 的 hidden 标记。
+ *
+ * ⚠️ **为什么需要单独覆写**：markdown-it 的 renderInline 是这样的：
+ *    有专门规则的 token 走那条规则，**不走** renderToken ——
+ *    而 `hidden`（渲染时整段跳过）恰恰是在 renderToken 里判的。
+ *    结果就是：给 text token 打上 hidden，它照样会被渲染出来。
+ *    （这是 markdown-it 15 的行为，规则表优先于 hidden 检查。）
+ */
+const defaultText =
+  md.renderer.rules.text ||
+  ((tokens, idx, options, env, self) => self.renderInlineAsText(tokens, idx, options, env, self))
+
+md.renderer.rules.text = (tokens, idx, options, env, self) => {
+  if (tokens[idx].hidden) return ''
+  return defaultText(tokens, idx, options, env, self)
+}
+
+/**
+ * 地址看起来像图片吗？
+ *
+ * ⚠️ **只认「路径结尾是常见图片后缀」的** —— 判得太宽（比如“所有 http 链接都当图片”）
+ *    会把正经的文档链接变成裂图，比不判还糟。
+ *
+ * ⚠️ **带查询串的地址也算**：CDN 上的图片常带 ?v=2 这种版本号，
+ *    所以后缀判断要允许后面再跟 ? 或 #。
+ */
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|ico)(\?|#|$)/i
+
+const looksLikeImageUrl = (href) => {
+  if (!href || !/^https?:\/\//i.test(href)) return false
+  return IMAGE_EXT_RE.test(href)
+}
+
 md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+  const href = tokens[idx].attrGet('href') || ''
+
+  // ⚠️ **裸图片地址**（模型把地址原样写出来了，没包成 ![](地址)）
+  //    → 直接渲染成图片。
+  //    客服场景很常见：知识库里的图片地址进了提示词，模型照抄成了一串地址，
+  //    用户看到的是一长串 https://…，而不是那张二维码。
+  if (looksLikeImageUrl(href)) {
+    tokens[idx].meta = { ...(tokens[idx].meta || {}), renderedAsImage: true }
+    const alt = md.utils.escapeHtml(tokens[idx + 1]?.content || '')
+    // ⚠️ 链接的文字**要藏起来**：裸图片地址的「文字」就是地址本身，
+    //    不藏的话会变成「图片 + 一长串地址」重复显示。
+    //    hidden 是 markdown-it 自带的标记（渲染时整段跳过）。
+    if (tokens[idx + 1] && tokens[idx + 1].type === 'text') {
+      tokens[idx + 1].hidden = true
+    }
+    return `<img src="${md.utils.escapeHtml(href)}" alt="${alt}" loading="lazy">`
+  }
+
   const targetIndex = tokens[idx].attrIndex('target')
   if (targetIndex < 0) {
     tokens[idx].attrPush(['target', '_blank'])
@@ -175,6 +231,18 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   }
   tokens[idx].attrSet('rel', 'noopener noreferrer')
   return defaultLinkOpen(tokens, idx, options, env, self)
+}
+
+md.renderer.rules.link_close = (tokens, idx, options, env, self) => {
+  // ⚠️ 链接不能嵌套 → 往前找最近的 link_open 就是这一段的开始。
+  //    那个 open 被渲染成 <img> 了的话，这里就不能再补 </a>（会多出一段没头的标签）。
+  for (let i = idx - 1; i >= 0; i--) {
+    if (tokens[i].type === 'link_open') {
+      if (tokens[i].meta?.renderedAsImage) return ''
+      break
+    }
+  }
+  return defaultLinkClose(tokens, idx, options, env, self)
 }
 
 /** 语言名只允许这些字符，免得拼到 class 里出问题 */

@@ -57,6 +57,7 @@ declare module 'vue' {
     ImagePreview: typeof import('./src/components/ImagePreview.vue')['default']
     KnowledgeFileDrawer: typeof import('./src/components/KnowledgeFileDrawer.vue')['default']
     KnowledgeFileUploadModal: typeof import('./src/components/KnowledgeFileUploadModal.vue')['default']
+    KnowledgeSourceList: typeof import('./src/components/KnowledgeSourceList.vue')['default']
     LikeFilled: typeof import('@ant-design/icons-vue')['LikeFilled']
     LikeOutlined: typeof import('@ant-design/icons-vue')['LikeOutlined']
     LoadingDots: typeof import('./src/components/LoadingDots.vue')['default']

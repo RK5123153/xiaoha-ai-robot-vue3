@@ -124,6 +124,15 @@
 
               <StreamMarkdownRender :content="msg.content" />
 
+              <!--
+                知识库来源 —— 这一轮是照着知识库回答的,把依据摆出来。
+                ⚠️ 只在有命中时显示:没查到东西的时候摆个空列表纯属噪音。
+              -->
+              <KnowledgeSourceList
+                v-if="msg.knowledge && msg.knowledge.length"
+                :sources="msg.knowledge"
+              />
+
               <!-- 用户主动点了「停止」:正文是半截的,标一下免得以为客服就答这么多 -->
               <p v-if="msg.stopped && !msg.pending" class="text-sm text-gray-400 mt-1">
                 已停止生成。
@@ -196,6 +205,7 @@ import StreamMarkdownRender from '@/components/StreamMarkdownRender.vue'
 import LoadingDots from '@/components/LoadingDots.vue'
 import ThinkingPanel from '@/components/ThinkingPanel.vue'
 import MessageActions from '@/components/MessageActions.vue'
+import KnowledgeSourceList from '@/components/KnowledgeSourceList.vue'
 import ChatInputBox from '@/components/ChatInputBox.vue'
 import BrandLogo from '@/components/BrandLogo.vue'
 import KnowledgeFileDrawer from '@/components/KnowledgeFileDrawer.vue'
@@ -410,6 +420,8 @@ const sendMessage = async () => {
     thinking: '',
     retrying: false,
     retryNotice: '',
+    // 知识库命中的那几条（后端 event: knowledge 下发）
+    knowledge: [],
   })
   // ⚠️ 必须在**推完之后**再算下标 —— 早一行的话这个下标指向的是用户消息,
   //    客服的回答会写进用户气泡里,而真正的回答气泡一直停在「正在思考…」。
@@ -451,6 +463,8 @@ const runStream = async (question, replyIndex) => {
         // 思考链不混进正文,但要攒起来单独显示(等检索/等模型的时候,
         // 后端可能一个字节都不发,只转圈用户会以为卡死了)
         target.thinking = s.thinking
+        // 知识库来源（后端 event: knowledge）—— 回答依据了哪几条知识
+        target.knowledge = s.knowledge
         // 后端要重试这一轮(厂商挂起了)—— 显示提示,思考链已经被累加器清掉了
         target.retrying = s.retrying
         target.retryNotice = s.retryNotice

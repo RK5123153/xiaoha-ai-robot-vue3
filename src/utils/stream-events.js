@@ -6,6 +6,8 @@
  *   event: message  → 正文分片，data 是 JSON 信封 {"v":"…"}
  *   event: thinking → 思考链增量，data 同上
  *   event: source   → 联网搜索的来源，data 是 JSON 数组 [{"title":"…","url":"…"}]
+ *   event: knowledge → 知识库命中的那几条，data 是 JSON 数组
+ *                    [{"file":"常见问题.md","heading":"…","distance":0.13}]
  *   event: retry    → 厂商把这一轮挂起了，后端要重发一次，data 是 JSON 信封（中文提示）
  *   event: error    → 这一轮没答出来，data 是 JSON 信封（中文原因）
  * </pre>
@@ -30,6 +32,8 @@ export const EV_MESSAGE = 'message'
 export const EV_THINKING = 'thinking'
 /** 联网搜索的来源（标题 + 链接） */
 export const EV_SOURCE = 'source'
+/** 知识库命中的那几条（文件 + 小节 + 距离） */
+export const EV_KNOWLEDGE = 'knowledge'
 /** 厂商把这一轮挂起了，后端要重发一次 */
 export const EV_RETRY = 'retry'
 /** 这一轮没答出来 */
@@ -96,6 +100,34 @@ export const parseSources = (raw) => {
 }
 
 /**
+ * 解析「知识库命中的那几条」
+ *
+ * <p>⚠️ 和 {@link parseSources} 一样<b>不走 JSON 信封</b> —— 后端发的是一个裸数组
+ *   （{@code StreamPayload.knowledge()}），前端按 {@code event: knowledge} 单独解析。
+ *
+ * @param {string} raw event.data 的原始内容
+ * @returns {Array<{file: string, heading: string, distance: number|null}>} 命中列表；解析不出来就是空数组
+ */
+export const parseKnowledge = (raw) => {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((k) => k && (k.file || k.heading))
+      .map((k) => ({
+        file: String(k.file || ''),
+        heading: String(k.heading || ''),
+        // ⚠️ distance 可能是 null（关键词召回命中的块没算过向量距离）
+        distance: typeof k.distance === 'number' ? k.distance : null,
+      }))
+  } catch {
+    // 不是合法 JSON → 当作没有来源（不能因为来源解析失败就把整轮回答搞挂）
+    return []
+  }
+}
+
+/**
  * 建一个流式累加器 —— 把 SSE 的一帧帧累成「这一轮现在是什么样」
  *
  * <p>用法：
@@ -125,6 +157,8 @@ export const createStreamCollector = () => {
     thinking: '',
     /** 联网搜索的来源 */
     sources: [],
+    /** 知识库命中的那几条（客服场景：回答依据了哪几条知识） */
+    knowledge: [],
     /** 后端给的失败原因（空 = 没失败） */
     error: '',
     /** 后端已经重试了几次 */
@@ -175,6 +209,23 @@ export const createStreamCollector = () => {
             if (s.url && seen.has(s.url)) continue
             seen.add(s.url)
             state.sources.push(s)
+          }
+        }
+        break
+      }
+
+      case EV_KNOWLEDGE: {
+        // ⚠️ 知识库命中的那几条（客服场景）：
+        //    回答是「照着知识库说的」，把来源摆出来，用户才能判断可不可信。
+        const list = parseKnowledge(payload)
+        if (list.length) {
+          // 多个 knowledge 事件就合并（同一块只留一条）
+          const seen = new Set(state.knowledge.map((k) => `${k.file}|${k.heading}`))
+          for (const k of list) {
+            const key = `${k.file}|${k.heading}`
+            if (seen.has(key)) continue
+            seen.add(key)
+            state.knowledge.push(k)
           }
         }
         break
