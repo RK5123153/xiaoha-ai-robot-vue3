@@ -38,6 +38,27 @@
           计算中 {{ hashPercent }}%
         </span>
       </dd>
+
+      <!--
+        所属知识库 —— **多知识库隔离**的另一半。
+
+        ⚠️ <b>文件归属哪个库,决定它能被哪个库的问题检索到</b>:
+           传到「星球客服库」的文件,问商城的时候不会被检索出来。
+        ⚠️ <b>上传途中不让改</b>:会话是按 (文件MD5, 知识库) 定位的,
+           中途换库就等于传了两份(而且有一份是残的)。
+      -->
+      <dt class="text-gray-500">所属知识库</dt>
+      <dd class="m-0">
+        <a-select
+          v-model:value="kbId"
+          class="w-full"
+          :options="kbStore.options"
+          :loading="!kbStore.loaded"
+          :disabled="busy"
+          placeholder="选择知识库"
+          aria-label="选择文件所属的知识库"
+        />
+      </dd>
     </dl>
 
     <!-- 上传进度 -->
@@ -95,6 +116,7 @@
 import { computed, ref, watch } from 'vue'
 import { customerServiceApi } from '@/api/customer-service.js'
 import { combineSignals, describeError, isRetryableError } from '@/api/base.js'
+import { useKnowledgeBaseStore } from '@/stores/knowledge-base.js'
 import { calculateFileMd5, formatFileSize, isAbortError } from '@/utils/file-md5.js'
 
 /**
@@ -143,6 +165,24 @@ const props = defineProps({
   file: { type: Object, default: null },
 })
 const emit = defineEmits(['update:open', 'done', 'busy'])
+
+/**
+ * 知识库 —— 文件归属于哪个库
+ *
+ * ⚠️ <b>默认跟着「客服页当前选中的库」走</b>:用户正在问「星球客服」,
+ *    顺手传个 FAQ,十有八九就是要传进星球库 —— 还得再选一遍,纯属多余。
+ *    (要传到别的库,在这个下拉框里改就行。)
+ */
+const kbStore = useKnowledgeBaseStore()
+
+/**
+ * 本次上传要落到哪个知识库
+ *
+ * ⚠️ <b>存一份快照,而不是直接读 store</b>:上传过程中用户可能去别处改了选择,
+ *    而上传会话是按 (文件MD5, 知识库) 定位的 —— 中途换了库,
+ *    「文件检查」找的会话和实际传片的会话就对不上了。
+ */
+const kbId = ref(null)
 
 /**
  * 当前处在哪一步
@@ -339,6 +379,8 @@ const uploadOneChunk = async (index, totalChunks, signal) => {
         fileSize: file.size,
         chunkSize: CHUNK_SIZE,
         fileName: file.name,
+        // ⚠️ 知识库 ID:文件最终归属于哪个库
+        kbId: kbId.value,
         signal,
       })
       uploadedBytes.value += blob.size
@@ -463,7 +505,9 @@ const startUpload = async () => {
     // ── 1. 查一下:这个内容是不是已经传过了 ──────────────────────
     phase.value = 'checking'
     statusText.value = '检查文件是否已存在…'
-    const checked = await customerServiceApi.checkFile({ fileMd5: md5.value })
+    // ⚠️ 知识库 ID 一起带上:上传会话按 (文件MD5, 知识库) 定位,
+    //    三步(检查 / 传片 / 合并)必须带的是同一个库
+    const checked = await customerServiceApi.checkFile({ fileMd5: md5.value, kbId: kbId.value })
 
     const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE))
     // ⚠️ 断点续传:后端记着「这个会话一共多少片」。
@@ -564,7 +608,7 @@ const mergeWithRetry = async (fileMd5, signal) => {
   let lastError = null
   for (let attempt = 1; attempt <= MERGE_ATTEMPTS; attempt++) {
     try {
-      return await customerServiceApi.mergeFile({ fileMd5, signal })
+      return await customerServiceApi.mergeFile({ fileMd5, kbId: kbId.value, signal })
     } catch (e) {
       if (isAbortError(e)) throw e
       lastError = e
@@ -611,6 +655,20 @@ watch(
       uploadController?.abort()
     }
   }
+)
+
+// 打开 → 把知识库清单拉回来,并把本次上传落到「当前选中的库」
+watch(
+  () => props.open,
+  (open) => {
+    if (!open) return
+    // ⚠️ 清单是后端给的,得先拉回来才知道有哪些选项
+    kbStore.loadBases()
+    // ⚠️ 每次打开都重新取一次当前选择:用户在别处换了库,
+    //    下次传文件就该落到新库里(而不是上一次那个)
+    kbId.value = kbStore.effectiveId
+  },
+  { immediate: true }
 )
 
 // 忙不忙 —— 给外面(抽屉)用来禁用「上传」按钮

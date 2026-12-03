@@ -72,6 +72,24 @@
     >
       <!-- 内容限宽:宽屏上不让气泡拉成一整行 -->
       <div ref="contentRef" class="mx-auto w-full max-w-3xl">
+        <!--
+          知识库选择 —— **多知识库隔离**:检索只会在所选知识库内进行。
+          ⚠️ 放在聊天记录顶部、而不是藏进设置页:它是「这一轮在问哪个业务」的前提,
+             换业务就得换知识库 —— 摆在眼前才不容易问错业务。
+          ⚠️ 选项来自后端(GET /customer-service/knowledge-base/list),不在这儿硬编码。
+        -->
+        <div class="flex justify-end mb-3">
+          <a-select
+            :value="kbStore.selectedId"
+            class="w-56"
+            :options="kbStore.options"
+            :loading="!kbStore.loaded"
+            placeholder="选择知识库"
+            aria-label="选择要咨询的知识库"
+            @change="kbStore.selectBase"
+          />
+        </div>
+
         <template v-for="msg in messages" :key="msg.id">
           <!-- 用户提问(靠右) -->
           <div v-if="msg.role === 'user'" data-msg class="flex justify-end mb-4">
@@ -213,6 +231,7 @@ import { createStreamCollector } from '@/utils/stream-events.js'
 import { phaseOf } from '@/utils/thinking.js'
 import { customerServiceApi } from '@/api/customer-service.js'
 import { useServiceStore } from '@/stores/service.js'
+import { useKnowledgeBaseStore } from '@/stores/knowledge-base.js'
 import { useDraft } from '@/composables/useDraft.js'
 
 const router = useRouter()
@@ -223,6 +242,14 @@ const router = useRouter()
  */
 const serviceStore = useServiceStore()
 const { messages } = storeToRefs(serviceStore)
+
+/**
+ * 知识库 —— 检索只在这个库里进行(多知识库业务隔离)
+ *
+ * ⚠️ <b>选中值放在 store 里</b>:问答页和「文件管理」抽屉都要用它
+ * (问的时候查这个库,传文件的时候传进这个库),两边得是同一个选择。
+ */
+const kbStore = useKnowledgeBaseStore()
 
 /** 输入框里的草稿(客服只有一份,不分会话) */
 const { text: message } = useDraft(ref('customer-service'))
@@ -452,6 +479,9 @@ const runStream = async (question, replyIndex) => {
     await customerServiceApi.chat({
       question,
       chatId,
+      // ⚠️ 知识库 ID:后端只在这个库里检索知识。
+      //    不传 = 查全部知识库(别的业务的内容会一起进上下文)。
+      kbId: kbStore.effectiveId,
       signal: controller.signal,
       onFrame: (frame) => {
         collector.push(frame)
@@ -521,6 +551,9 @@ const runStream = async (question, replyIndex) => {
 
 onMounted(() => {
   watchContentHeight()
+  // ⚠️ 先把知识库清单拉回来:下拉框得知道有哪些选项,
+  //    这一轮提问也要带上选中的知识库 ID(检索只在该库内进行)
+  kbStore.loadBases()
   // 进页面时贴到底(欢迎语只有一条,但对话是从 store 里恢复的,可能已经很长)
   scrollToBottom(true)
 })

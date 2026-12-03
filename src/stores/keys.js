@@ -12,4 +12,6 @@ export const STORAGE_KEYS = {
   tools: 'xiaoha-ai-robot.tools',
   /** 每个会话的输入框草稿 */
   drafts: 'xiaoha-ai-robot.drafts',
+  /** 当前选中的知识库(多知识库隔离:检索只在这个库里进行) */
+  knowledgeBase: 'xiaoha-ai-robot.knowledge-base',
 }

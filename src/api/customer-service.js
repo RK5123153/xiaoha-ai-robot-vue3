@@ -20,6 +20,7 @@
 import {
   API_BASE,
   fetchWithTimeout,
+  getJson,
   postJson,
   readApiError,
   unwrap,
@@ -75,6 +76,20 @@ export const customerServiceApi = {
       signal,
       onFrame,
     })
+  },
+
+  /**
+   * 知识库清单 —— 前端下拉框的选项从这儿来
+   *
+   * <p>⚠️ <b>不要在前端硬编码知识库 ID</b>(「1 是星球、2 是商城」那种):
+   *    库里加一行知识库,前端不用改代码。
+   *
+   * @returns {Promise<Array<{id: number, code: string, name: string, description: string, defaultKb: boolean}>>}
+   */
+  async listKnowledgeBases() {
+    const payload = await getJson(`${CUSTOMER_BASE}/knowledge-base/list`)
+    const data = unwrap(payload)
+    return Array.isArray(data) ? data : []
   },
 
   /**

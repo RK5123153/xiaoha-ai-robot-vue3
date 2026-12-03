@@ -92,6 +92,23 @@
           />
         </div>
 
+        <!--
+          所属知识库 —— 筛「这个库里的文件」。
+          ⚠️ 选项来自后端(GET /customer-service/knowledge-base/list),不在这儿硬编码。
+        -->
+        <div class="flex flex-col gap-1">
+          <span class="text-xs text-gray-500">所属知识库</span>
+          <a-select
+            v-model:value="form.kbId"
+            class="w-40"
+            :options="kbOptions"
+            :loading="!kbStore.loaded"
+            placeholder="全部知识库"
+            allow-clear
+            aria-label="按所属知识库筛选"
+          />
+        </div>
+
         <div class="flex items-center gap-2">
           <a-button type="primary" :loading="loading" @click="applyQuery">
             <template #icon><SearchOutlined /></template>
@@ -450,7 +467,7 @@
         </template>
 
         <dt class="text-gray-500">所属知识库</dt>
-        <dd class="m-0 text-gray-800">{{ detail.kbId ?? '默认知识库' }}</dd>
+        <dd class="m-0 text-gray-800">{{ kbNameOf(detail.kbId) }}</dd>
 
         <dt class="text-gray-500">创建时间</dt>
         <dd class="m-0 text-gray-800">{{ formatTime(detail.createTime) }}</dd>
@@ -487,6 +504,7 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { customerServiceApi } from '@/api/customer-service.js'
 import { describeError } from '@/api/base.js'
+import { useKnowledgeBaseStore } from '@/stores/knowledge-base.js'
 import { copyText } from '@/utils/clipboard.js'
 import { safeGetItem, safeSetItem } from '@/utils/storage.js'
 import { formatFileSize } from '@/utils/file-md5.js'
@@ -497,6 +515,38 @@ const props = defineProps({
   open: { type: Boolean, default: false },
 })
 const emit = defineEmits(['update:open'])
+
+/**
+ * 知识库 —— 清单(下拉框选项 + 表格里那一列的名字)
+ *
+ * ⚠️ <b>和客服页共用同一个 store</b>:那边选中的库,这边也得看得见 ——
+ * 「我在问星球,文件列表里看到的却是商城的」比没有更让人困惑。
+ */
+const kbStore = useKnowledgeBaseStore()
+
+/**
+ * 知识库下拉框的选项
+ *
+ * <p>⚠️ <b>不带「全部」这一项</b>:用 {@code allow-clear} 清空来表示「不过滤」——
+ *    多一个选项就多一种「到底是选了它还是没选」的歧义。
+ */
+const kbOptions = computed(() => kbStore.options)
+
+/**
+ * 知识库 ID → 名字(表格里那一列显示的)
+ *
+ * <p>⚠️ <b>找不到就退回显示 ID</b>:清单还没拉到(或者那个库被停用了)时,
+ *    至少让人看得出「归属是哪个 ID」,而不是一片空白 ——
+ *    空白会让人以为是「没归到任何库」。
+ *
+ * @param {number|null|undefined} kbId 知识库 ID
+ * @returns {string}
+ */
+const kbNameOf = (kbId) => {
+  if (kbId === null || kbId === undefined) return '未分配'
+  const found = kbStore.bases.find((b) => b.id === kbId)
+  return found ? found.name || found.code || String(kbId) : String(kbId)
+}
 
 /** 列表里的文件 */
 const files = ref([])
@@ -576,6 +626,8 @@ const form = reactive({
   dateRange: null,
   /** 处理状态:-1 = 全部 */
   status: -1,
+  /** 所属知识库 ID;null = 全部 */
+  kbId: null,
 })
 
 /** 生效中的查询条件 */
@@ -586,11 +638,17 @@ const applied = reactive({
   dateRange: null,
   /** 处理状态:-1 = 全部 */
   status: -1,
+  /** 所属知识库 ID;null = 全部 */
+  kbId: null,
 })
 
 /** 现在是不是「筛着看」—— 空状态和提示条都要靠它 */
 const hasActiveQuery = computed(
-  () => !!applied.fileName || !!applied.dateRange?.length || applied.status >= 0
+  () =>
+    !!applied.fileName ||
+    !!applied.dateRange?.length ||
+    applied.status >= 0 ||
+    applied.kbId !== null
 )
 
 /**
@@ -817,6 +875,14 @@ const columns = ref([
     customRender: ({ record }) => record.fileSizeText || formatFileSize(record.fileSize),
   },
   {
+    title: '所属知识库',
+    dataIndex: 'kbId',
+    key: 'kbId',
+    width: 120,
+    // ⚠️ 渲染成知识库**名字**(而不是 ID):ID 对用户没有意义
+    customRender: ({ record }) => kbNameOf(record.kbId),
+  },
+  {
     title: '状态',
     dataIndex: 'status',
     key: 'status',
@@ -970,6 +1036,7 @@ const applyQuery = async () => {
   applied.fileName = (form.fileName || '').trim()
   applied.dateRange = range.length === 2 ? [range[0], range[1]] : null
   applied.status = form.status
+  applied.kbId = form.kbId ?? null
   current.value = 1
   selectedKeys.value = []
   await loadFiles()
@@ -982,9 +1049,11 @@ const resetQuery = async () => {
   form.fileName = ''
   form.dateRange = null
   form.status = -1
+  form.kbId = null
   applied.fileName = ''
   applied.dateRange = null
   applied.status = -1
+  applied.kbId = null
   current.value = 1
   selectedKeys.value = []
   await loadFiles()
@@ -1006,6 +1075,8 @@ const loadFiles = async ({ silent = false } = {}) => {
       // ⚠️ 条件只认**生效的那份**(applied)—— 用户填了还没点查询的不算
       // -1 = 全部 → 不传这个参数(后端把 null 当「不过滤」)
       status: applied.status >= 0 ? applied.status : undefined,
+      // ⚠️ 知识库:null = 不按库过滤(后端把 null 当「全部」)
+      kbId: applied.kbId ?? undefined,
       fileName: applied.fileName || undefined,
       startDate: applied.dateRange?.[0],
       endDate: applied.dateRange?.[1],
@@ -1325,6 +1396,8 @@ watch(
       // 重新打开时清掉上次的反馈(免得一句老提示杵在那儿)
       clearFeedback()
       selectedKeys.value = []
+      // ⚠️ 知识库清单:下拉框的选项、表格里「所属知识库」那一列的名字都靠它
+      kbStore.loadBases()
       loadFiles()
     } else {
       // 关了就不刷了 —— 后台刷新看不见,还在跑纯属浪费
